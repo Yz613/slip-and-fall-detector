@@ -1,0 +1,24 @@
+{
+  "backbone": "yolov8n-pose.pt",
+  "trained_datasets": [
+    "CAUCAFall",
+    "Essex",
+    "GMDCSA24",
+    "Le2i",
+    "MCFD",
+    "URFD"
+  ],
+  "total_training_videos": 788,
+  "window_sec": 2.2,
+  "stride_sec": 0.55,
+  "window_len": 64,
+  "stride": 16,
+  "target_len": 32,
+  "seq_feature_dim": 103,
+  "ensemble_weights": {
+    "bigru": 0.25,
+    "tcn": 0.3,
+    "kinematic": 0.45
+  },
+  "default_threshold": 0.5
+}
