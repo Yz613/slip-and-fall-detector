@@ -89,7 +89,8 @@ async function bootstrapApp() {
     await Promise.all([loadSites(), loadCameras(), loadIncidents(), loadWebhooks()]);
     connectWebSocket();
     if (state.pollTimer) clearInterval(state.pollTimer);
-    state.pollTimer = setInterval(refreshLiveSnapshots, 2500);
+    // Headless monitoring: poll lightweight camera status every 5s (no live video streaming overhead)
+    state.pollTimer = setInterval(loadCameras, 5000);
   } catch {
     showAuth();
   }
@@ -219,18 +220,16 @@ async function loadCameras() {
   grid.innerHTML = state.cameras.map((c) => {
     const rt = c.runtime || {};
     const online = rt.status === "ONLINE";
-    const snapUrl = `/api/cameras/${encodeURIComponent(c.id)}/snapshot?token=${encodeURIComponent(state.token)}&t=${Date.now()}`;
     return `
       <article class="cam-card" data-cam="${esc(c.id)}">
-        <div class="cam-preview">
-          <img src="${snapUrl}" alt="Preview for ${esc(c.name)}" onerror="this.style.opacity='0.2'" />
-        </div>
         <div class="cam-body">
           <div class="row space-between">
             <strong>${esc(c.name)}</strong>
             <span class="badge ${online ? "online" : "neutral"}">${esc(rt.status || "STOPPED")}</span>
           </div>
+          <div class="hint" style="word-break:break-all">${esc(c.source_url)}</div>
           <div class="cam-meta">
+            <span>Scan: ${c.target_fps} FPS</span>
             <span>Thresh: ${c.threshold}</span>
             <span>Dwell: ${c.critical_dwell_sec}s</span>
             <span>Zones: ${(c.exclusion_zones || []).length}</span>
@@ -240,7 +239,7 @@ async function loadCameras() {
           <div class="row wrap">
             ${online
               ? `<button type="button" class="btn danger-ghost sm" data-action="stop" data-id="${esc(c.id)}">Stop</button>`
-              : `<button type="button" class="btn ok sm" data-action="start" data-id="${esc(c.id)}">Start Monitoring</button>`}
+              : `<button type="button" class="btn ok sm" data-action="start" data-id="${esc(c.id)}">Start Headless Monitor</button>`}
             <button type="button" class="btn ghost sm" data-action="zones" data-id="${esc(c.id)}">Exclusion Zones</button>
             <button type="button" class="btn ghost sm" data-action="delete" data-id="${esc(c.id)}">Remove</button>
           </div>
@@ -248,16 +247,6 @@ async function loadCameras() {
       </article>
     `;
   }).join("");
-}
-
-function refreshLiveSnapshots() {
-  if (document.getElementById("panel-cameras").classList.contains("hidden")) return;
-  for (const c of state.cameras) {
-    if (c.runtime?.status === "ONLINE") {
-      const img = document.querySelector(`.cam-card[data-cam="${c.id}"] img`);
-      if (img) img.src = `/api/cameras/${encodeURIComponent(c.id)}/snapshot?token=${encodeURIComponent(state.token)}&t=${Date.now()}`;
-    }
-  }
 }
 
 document.getElementById("cameras-grid").addEventListener("click", async (e) => {
@@ -460,36 +449,51 @@ document.getElementById("export-feedback-btn").addEventListener("click", async (
   a.click();
 });
 
-/* --- Instant Upload Analyzer --- */
+/* --- Archive Footage Scanner (Fast Skip-Frame Scan -> Full-FPS Clip Pull) --- */
 document.getElementById("upload-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const fileInput = document.getElementById("upload-file");
   if (!fileInput.files.length) return;
+  const file = fileInput.files[0];
   const btn = document.getElementById("upload-submit");
   const out = document.getElementById("upload-result");
   btn.disabled = true;
-  btn.textContent = "Analyzing…";
+  btn.textContent = "Scanning footage & pulling full-FPS clips…";
   out.classList.add("hidden");
   try {
     const fd = new FormData();
-    fd.append("file", fileInput.files[0]);
-    const skip = document.getElementById("upload-skip").value;
+    fd.append("file", file);
+    const fps = document.getElementById("upload-fps").value;
     const th = document.getElementById("upload-threshold").value;
-    const res = await api(`/api/analyze/upload?frame_skip=${skip}&threshold=${th}`, { method: "POST", body: fd });
-    out.innerHTML = `
-      <div class="row space-between">
-        <strong>${esc(res.filename)}</strong>
-        <span class="badge ${res.is_fall ? "critical" : "ok"}">${res.is_fall ? "FALL DETECTED" : "NORMAL"} (${(res.fall_probability * 100).toFixed(1)}%)</span>
-      </div>
-      <pre style="overflow:auto;font-size:0.8rem;margin:0.75rem 0 0">${esc(JSON.stringify(res, null, 2))}</pre>
-    `;
+    const pad = document.getElementById("upload-pad").value;
+    const isImage = file.type.startsWith("image/");
+    const endpoint = isImage
+      ? `/api/analyze/upload?threshold=${th}`
+      : `/api/analyze/archive?target_fps=${fps}&threshold=${th}&pre_entry_pad_sec=${pad}&camera_name=${encodeURIComponent(file.name)}`;
+    const res = await api(endpoint, { method: "POST", body: fd });
+    if (isImage) {
+      out.innerHTML = `
+        <div class="row space-between">
+          <strong>${esc(res.filename)}</strong>
+          <span class="badge ${res.is_fall ? "critical" : "ok"}">${res.is_fall ? "FALL DETECTED" : "NORMAL"} (${(res.fall_probability * 100).toFixed(1)}%)</span>
+        </div>`;
+    } else {
+      out.innerHTML = `
+        <div class="row space-between">
+          <strong>${esc(res.filename)} (${res.video_duration_sec}s @ ${res.raw_fps} FPS)</strong>
+          <span class="badge ${res.incidents_found > 0 ? "critical" : "ok"}">${res.incidents_found} Fall Incident(s) Pulled</span>
+        </div>
+        <p class="muted" style="margin-top:0.5rem">Scanned at ${res.scan_fps} FPS in ${res.scan_seconds}s (${res.speedup_vs_realtime}× real-time, ${res.motion_skipped_frames} static frames skipped). Full-FPS clips from 1s before subject entry have been added to the <strong>Incidents &amp; Clips</strong> tab.</p>
+      `;
+      if (res.incidents_found > 0) await loadIncidents();
+    }
     out.classList.remove("hidden");
   } catch (err) {
     out.innerHTML = `<p class="error-msg">${esc(err.message)}</p>`;
     out.classList.remove("hidden");
   } finally {
     btn.disabled = false;
-    btn.textContent = "Analyze File";
+    btn.textContent = "Scan Footage & Extract Full-FPS Clips";
   }
 });
 

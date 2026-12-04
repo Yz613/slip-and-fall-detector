@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from src.predict import IMAGE_EXTS, SlipAndFallDetector
-from src.stream_engine import CameraWorker
+from src.stream_engine import CameraWorker, scan_archive_video
 
 from .auth import create_access_token, decode_access_token, get_current_claims, hash_password, verify_password
 from .database import Database
@@ -128,7 +128,9 @@ def _seed_demo_account() -> None:
         full_name="Facility Admin",
     )
     sites = db.list_sites(org["id"])
-    demo_video = os.path.join(PROJECT_ROOT, "artifacts", "demo_outputs", "fall-01_annotated.mp4")
+    demo_video = os.path.join(PROJECT_ROOT, "artifacts", "demo_outputs", "sample_fall_clean.mp4")
+    if not os.path.exists(demo_video):
+        demo_video = os.path.join(PROJECT_ROOT, "artifacts", "demo_outputs", "fall-01_annotated.mp4")
     if os.path.exists(demo_video) and sites:
         db.create_camera(
             org_id=org["id"],
@@ -411,6 +413,56 @@ async def analyze_upload(
         else:
             res = await asyncio.to_thread(det.predict_video, tmp_path, None, frame_skip)
         res.pop("timeline", None)
+        res["filename"] = file.filename
+        return res
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+@app.post("/api/analyze/archive")
+async def analyze_archive_footage(
+    file: UploadFile = File(...),
+    camera_name: str = Query("Recorded Archive Footage"),
+    target_fps: float = Query(10.0, ge=5.0, le=30.0),
+    threshold: float = Query(0.60, ge=0.1, le=0.95),
+    pre_entry_pad_sec: float = Query(1.0, ge=0.0, le=10.0),
+    post_fall_pad_sec: float = Query(5.0, ge=0.5, le=30.0),
+    claims: Dict[str, Any] = Depends(get_current_claims),
+) -> Dict[str, Any]:
+    """Fast non-real-time batch scan: skips frames + motion gates, then extracts FULL-FPS original clips
+    starting 1s BEFORE the subject entered the frame, logs Incidents, and fires Webhooks + WebSocket alerts.
+    """
+    ext = os.path.splitext(file.filename or "")[1].lower() or ".mp4"
+    fd, tmp_path = tempfile.mkstemp(suffix=ext)
+    os.close(fd)
+    try:
+        content = await file.read()
+        with open(tmp_path, "wb") as f:
+            f.write(content)
+        sites = db.list_sites(claims["org_id"])
+        site_id = sites[0]["id"] if sites else "site_default"
+        res = await asyncio.to_thread(
+            scan_archive_video,
+            video_path=tmp_path,
+            detector=get_detector(),
+            clips_dir=CLIPS_DIR,
+            org_id=claims["org_id"],
+            site_id=site_id,
+            camera_id="archive_upload",
+            camera_name=camera_name or (file.filename or "Archive Video"),
+            target_fps=target_fps,
+            threshold=threshold,
+            pre_entry_pad_sec=pre_entry_pad_sec,
+            post_fall_pad_sec=post_fall_pad_sec,
+        )
+        saved_incidents = []
+        for inc_payload in res["incidents"]:
+            inc = db.create_incident(inc_payload)
+            saved_incidents.append(inc)
+            await hub.broadcast(inc["org_id"], {"type": "incident", "data": inc})
+            await dispatch_webhooks(db, inc["org_id"], f"fall.{inc['tier'].lower()}", inc)
+        res["incidents"] = saved_incidents
         res["filename"] = file.filename
         return res
     finally:

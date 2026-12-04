@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import glob
 import os
+import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -101,13 +103,14 @@ class PersonTrack:
     ref_floor_y: float = 0.0
     missed_frames: int = 0
     seen_frames: int = 0
+    first_seen_ts: float = 0.0
     # Two-tier fall state machine
     fall_active: bool = False
     fall_start_ts: float = 0.0
     peak_prob: float = 0.0
     near_miss_emitted: bool = False
     critical_emitted: bool = False
-    last_alert_ts: float = 0.0
+    last_alert_ts: float = -1e9
     in_exclusion_zone: Optional[str] = None
 
 
@@ -121,14 +124,20 @@ class MultiPersonTracker:
         self._next_id = 1
         self.tracks: Dict[int, PersonTrack] = {}
 
-    def update(self, detections: List[PersonDetection], frame_shape: Tuple[int, int]) -> List[PersonTrack]:
+    def update(
+        self,
+        detections: List[PersonDetection],
+        frame_shape: Tuple[int, int],
+        timestamp: Optional[float] = None,
+    ) -> List[PersonTrack]:
+        now = float(timestamp if timestamp is not None else time.time())
         h_img, w_img = frame_shape
         diag = float(np.hypot(w_img, h_img)) + 1e-6
 
         track_ids = list(self.tracks.keys())
         if not track_ids:
             for d in detections:
-                self._create_track(d)
+                self._create_track(d, now)
             return list(self.tracks.values())
 
         if not detections:
@@ -167,12 +176,12 @@ class MultiPersonTracker:
                 self.tracks[tid].missed_frames += 1
         for ci, det in enumerate(detections):
             if ci not in matched_d:
-                self._create_track(det)
+                self._create_track(det, now)
 
         self._prune()
         return list(self.tracks.values())
 
-    def _create_track(self, det: PersonDetection) -> None:
+    def _create_track(self, det: PersonDetection, now: float) -> None:
         tid = self._next_id
         self._next_id += 1
         buf = deque(maxlen=self.win_len)
@@ -183,6 +192,7 @@ class MultiPersonTracker:
             keypoints=det.keypoints,
             kpt_buffer=buf,
             seen_frames=1,
+            first_seen_ts=now,
         )
 
     def _prune(self) -> None:
@@ -272,7 +282,7 @@ class FallStreamProcessor:
             return vis, []
 
         detections = self.detector.pose_model.detect_people(frame_bgr)
-        tracks = self.tracker.update(detections, (h_img, w_img))
+        tracks = self.tracker.update(detections, (h_img, w_img), timestamp=now)
 
         alerts: List[Dict[str, Any]] = []
         min_buf = max(8, int(round(0.9 * self.target_fps)))
@@ -313,6 +323,8 @@ class FallStreamProcessor:
                             "track_id": tr.track_id,
                             "probability": round(tr.peak_prob, 4),
                             "dwell_seconds": round(dwell, 2),
+                            "first_seen_ts": tr.first_seen_ts,
+                            "fall_start_ts": tr.fall_start_ts,
                             "timestamp": now,
                         })
                 else:
@@ -325,6 +337,8 @@ class FallStreamProcessor:
                             "track_id": tr.track_id,
                             "probability": round(tr.peak_prob, 4),
                             "dwell_seconds": round(dwell, 2),
+                            "first_seen_ts": tr.first_seen_ts,
+                            "fall_start_ts": tr.fall_start_ts,
                             "timestamp": now,
                         })
                     tr.fall_active = False
@@ -347,6 +361,8 @@ class FallStreamProcessor:
                     "track_id": tr.track_id,
                     "probability": round(tr.peak_prob, 4),
                     "dwell_seconds": round(dwell, 2),
+                    "first_seen_ts": tr.first_seen_ts,
+                    "fall_start_ts": tr.fall_start_ts,
                     "timestamp": now,
                 })
         return alerts
@@ -471,6 +487,10 @@ class CameraWorker:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._latest_jpeg: Optional[bytes] = None
+        # Full-FPS raw compressed JPEG ring buffer (45s @ 30fps = 1350 frames, ~35MB RAM)
+        # Allows instant extraction of unskipped original footage from 1s BEFORE the person entered frame!
+        self._raw_ring: deque[Tuple[float, bytes]] = deque(maxlen=1350)
+        self._raw_fps: float = 30.0
         self.status: str = "STOPPED"
         self.last_heartbeat: float = 0.0
         self.error_msg: Optional[str] = None
@@ -522,12 +542,48 @@ class CameraWorker:
             self._thread.join(timeout=3.0)
         self.status = "STOPPED"
 
+    def _export_full_fps_from_ring(
+        self, start_ts: float, out_mp4: str, out_jpg: str
+    ) -> bool:
+        """Export full-FPS unskipped clean footage from `start_ts` (1s before subject entry) to present."""
+        with self._lock:
+            items = [(ts, jb) for ts, jb in self._raw_ring if ts >= start_ts]
+            fps = self._raw_fps
+        if not items:
+            return self.processor.export_clip_snapshot(out_mp4, out_jpg)
+        os.makedirs(os.path.dirname(os.path.abspath(out_mp4)), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(out_jpg)), exist_ok=True)
+        first = cv2.imdecode(np.frombuffer(items[0][1], dtype=np.uint8), cv2.IMREAD_COLOR)
+        if first is None:
+            return False
+        h, w = first.shape[:2]
+        writer = None
+        for codec in ("avc1", "mp4v"):
+            wr = cv2.VideoWriter(out_mp4, cv2.VideoWriter_fourcc(*codec), max(5.0, fps), (w, h))
+            if wr.isOpened():
+                writer = wr
+                break
+        if writer is None:
+            return False
+        last_fr = first
+        for _, jb in items:
+            fr = cv2.imdecode(np.frombuffer(jb, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if fr is not None:
+                writer.write(fr)
+                last_fr = fr
+        writer.release()
+        cv2.imwrite(out_jpg, last_fr)
+        return True
+
     def _emit_alerts(self, alerts: List[Dict[str, Any]]) -> None:
         for al in alerts:
             inc_id = f"inc_{uuid.uuid4().hex[:12]}"
             mp4_path = os.path.join(self.clips_dir, f"{inc_id}.mp4")
             jpg_path = os.path.join(self.clips_dir, f"{inc_id}.jpg")
-            saved = self.processor.export_clip_snapshot(mp4_path, jpg_path)
+            # Start 1.0 second BEFORE the person entered the frame!
+            entry_ts = float(al.get("first_seen_ts") or al["timestamp"])
+            clip_start_ts = entry_ts - 1.0
+            saved = self._export_full_fps_from_ring(clip_start_ts, mp4_path, jpg_path)
             payload = {
                 "id": inc_id,
                 "org_id": self.org_id,
@@ -572,9 +628,10 @@ class CameraWorker:
             raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
             if raw_fps <= 1.0 or raw_fps > 120.0:
                 raw_fps = 30.0
+            self._raw_fps = raw_fps
             skip = max(1, int(round(raw_fps / self.processor.target_fps)))
             is_local_file = os.path.isfile(src)
-            step_interval = 1.0 / self.processor.target_fps
+            step_interval = 1.0 / raw_fps
             raw_idx = 0
 
             while not self._stop_evt.is_set():
@@ -587,20 +644,27 @@ class CameraWorker:
                             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                             continue
                     break
+                # Buffer EVERY raw frame (full FPS, clean unannotated JPEG) in RAM ring buffer
+                now_ts = time.time()
+                ok_raw, raw_jb = cv2.imencode(".jpg", fr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if ok_raw:
+                    with self._lock:
+                        self._raw_ring.append((now_ts, raw_jb.tobytes()))
+
                 if raw_idx % skip == 0:
                     with self._lock:
-                        vis, alerts = self.processor.process_frame(fr)
+                        vis, alerts = self.processor.process_frame(fr, timestamp=now_ts)
                     ok_jpg, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
                     if ok_jpg:
                         with self._lock:
                             self._latest_jpeg = buf.tobytes()
-                    self.last_heartbeat = time.time()
+                    self.last_heartbeat = now_ts
                     if alerts:
                         self._emit_alerts(alerts)
-                    if is_local_file:
-                        sleep_for = step_interval - (time.time() - t_start)
-                        if sleep_for > 0:
-                            time.sleep(sleep_for)
+                if is_local_file:
+                    sleep_for = step_interval - (time.time() - t_start)
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
                 raw_idx += 1
 
             cap.release()
@@ -645,3 +709,184 @@ class CameraWorker:
             if sleep_for > 0:
                 time.sleep(sleep_for)
         self._emit_alerts(self.processor.flush_active_falls())
+
+
+def extract_full_fps_segment(
+    video_path: str,
+    start_sec: float,
+    end_sec: float,
+    out_mp4: str,
+    out_jpg: str,
+) -> bool:
+    """Extract the exact full-FPS unskipped original segment [start_sec, end_sec] from a recorded video.
+
+    Uses lossless/fast ffmpeg stream extraction when available, falling back to full-FPS OpenCV decode/encode.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(out_mp4)), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_jpg)), exist_ok=True)
+    duration = max(0.5, end_sec - start_sec)
+
+    # Try ffmpeg first for fast, browser-compatible H.264 full-FPS extraction
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        cmd = [
+            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{max(0.0, start_sec):.3f}",
+            "-i", video_path,
+            "-t", f"{duration:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-movflags", "+faststart", "-an",
+            out_mp4,
+        ]
+        try:
+            r = subprocess.run(cmd, timeout=60)
+            if r.returncode == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1024:
+                # Grab thumbnail from middle of fall segment
+                cap = cv2.VideoCapture(out_mp4)
+                n_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                if n_f > 2:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(n_f * 0.7))
+                ok, fr = cap.read()
+                cap.release()
+                if ok and fr is not None:
+                    cv2.imwrite(out_jpg, fr)
+                return True
+        except Exception:
+            pass
+
+    # Fallback: OpenCV full-FPS extraction
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return False
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if fps <= 1.0 or fps > 120.0:
+        fps = 30.0
+    s_f = max(0, int(round(start_sec * fps)))
+    e_f = max(s_f + 1, int(round(end_sec * fps)))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, s_f)
+
+    writer = None
+    last_fr = None
+    cur = s_f
+    while cur <= e_f:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if writer is None:
+            h, w = fr.shape[:2]
+            for codec in ("avc1", "mp4v"):
+                wr = cv2.VideoWriter(out_mp4, cv2.VideoWriter_fourcc(*codec), fps, (w, h))
+                if wr.isOpened():
+                    writer = wr
+                    break
+            if writer is None:
+                cap.release()
+                return False
+        writer.write(fr)
+        last_fr = fr
+        cur += 1
+    cap.release()
+    if writer is not None:
+        writer.release()
+    if last_fr is not None:
+        cv2.imwrite(out_jpg, last_fr)
+        return True
+    return False
+
+
+def scan_archive_video(
+    video_path: str,
+    detector: SlipAndFallDetector,
+    clips_dir: str,
+    org_id: str,
+    site_id: str,
+    camera_id: str,
+    camera_name: str,
+    target_fps: float = 10.0,
+    threshold: float = 0.60,
+    critical_dwell_sec: float = 3.0,
+    pre_entry_pad_sec: float = 1.0,
+    post_fall_pad_sec: float = 5.0,
+    enable_motion_gate: bool = True,
+    exclusion_zones: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Fast non-real-time batch scanner: scans at target_fps + motion gate, then pulls FULL-FPS
+    original evidence clips starting `pre_entry_pad_sec` (1s) BEFORE the subject entered the frame!
+    """
+    t0 = time.time()
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open archive video: {video_path}")
+
+    raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if raw_fps <= 1.0 or raw_fps > 120.0:
+        raw_fps = 30.0
+    total_raw_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    skip = max(1, int(round(raw_fps / max(5.0, target_fps))))
+    eff_fps = raw_fps / float(skip)
+
+    proc = FallStreamProcessor(
+        detector=detector,
+        target_fps=eff_fps,
+        threshold=threshold,
+        critical_dwell_sec=critical_dwell_sec,
+        enable_motion_gate=enable_motion_gate,
+        exclusion_zones=exclusion_zones,
+    )
+
+    raw_alerts: List[Dict[str, Any]] = []
+    raw_idx = 0
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if raw_idx % skip == 0:
+            video_sec = raw_idx / raw_fps
+            _, als = proc.process_frame(fr, timestamp=video_sec)
+            raw_alerts.extend(als)
+        raw_idx += 1
+    duration_sec = raw_idx / raw_fps
+    raw_alerts.extend(proc.flush_active_falls(timestamp=duration_sec))
+    cap.release()
+
+    # Pull FULL-FPS original clips from (entry_sec - 1.0s) to (alert_sec + post_fall_pad_sec)
+    incidents = []
+    for al in raw_alerts:
+        inc_id = f"inc_{uuid.uuid4().hex[:12]}"
+        entry_sec = float(al.get("first_seen_ts", 0.0))
+        alert_sec = float(al.get("timestamp", duration_sec))
+        clip_start = max(0.0, entry_sec - pre_entry_pad_sec)
+        clip_end = min(duration_sec, alert_sec + post_fall_pad_sec)
+        mp4_path = os.path.join(clips_dir, f"{inc_id}.mp4")
+        jpg_path = os.path.join(clips_dir, f"{inc_id}.jpg")
+        saved = extract_full_fps_segment(video_path, clip_start, clip_end, mp4_path, jpg_path)
+        incidents.append({
+            "id": inc_id,
+            "org_id": org_id,
+            "site_id": site_id,
+            "camera_id": camera_id,
+            "camera_name": camera_name,
+            "tier": al["tier"],
+            "track_id": al["track_id"],
+            "probability": al["probability"],
+            "dwell_seconds": al["dwell_seconds"],
+            "timestamp": time.time(),
+            "clip_start_sec": round(clip_start, 2),
+            "clip_end_sec": round(clip_end, 2),
+            "subject_entry_sec": round(entry_sec, 2),
+            "clip_path": f"/clips/{inc_id}.mp4" if saved else None,
+            "thumb_path": f"/clips/{inc_id}.jpg" if saved else None,
+        })
+
+    elapsed = time.time() - t0
+    return {
+        "video_duration_sec": round(duration_sec, 2),
+        "raw_fps": round(raw_fps, 2),
+        "scan_fps": round(eff_fps, 2),
+        "scan_seconds": round(elapsed, 2),
+        "speedup_vs_realtime": round(duration_sec / max(elapsed, 1e-6), 2),
+        "motion_skipped_frames": proc.frames_skipped_motion,
+        "incidents_found": len(incidents),
+        "incidents": incidents,
+    }
+
