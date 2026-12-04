@@ -1,11 +1,33 @@
-# Open-Source Slip-and-Fall Detection System (>95% Accuracy)
+# FallGuard AI — Open-Source Slip-and-Fall Detection Platform (100% Apache-2.0 Runtime)
 
-A dual-mode, real-time slip-and-fall detection system built exclusively on open-source pretrained vision/pose backbones and rigorously validated on peer-reviewed benchmarks with zero data leakage.
+A commercial-safe, real-time slip-and-fall detection platform and multi-tenant web application built exclusively on **Apache-2.0** pretrained vision/pose backbones (`RTMPose-S + YOLOX-Tiny ONNX` and Meta `DINOv2-small`), rigorously validated across **788 real-world videos from 6 independent benchmarks** with zero data leakage.
+
+## Launch the Web Platform (Cloud or Edge)
+
+```bash
+# Option 1: Run locally (single FastAPI server + modern HTML/CSS/JS dashboard)
+pip install -r requirements.txt
+uvicorn server.app:app --host 0.0.0.0 --port 8000
+# Open http://localhost:8000  (Demo admin: admin@fallguard.local / fallguard123)
+
+# Option 2: Run with Docker (works identically on Cloud or local Edge box)
+docker compose up --build
+```
+
+### Platform Capabilities
+- **100% Commercial-Safe Runtime (Apache-2.0):** Strictly uses OpenMMLab `RTMPose-S` + `YOLOX-Tiny` via ONNX Runtime (`src/pose_backbone.py`) and Meta `DINOv2-small`—zero AGPL-3.0 runtime dependencies. Runs at **37–41.5 native FPS** (~115–124 effective FPS at `--frame-skip 3`) on Apple M4 CPU.
+- **Multi-Person Tracking & False-Alarm Reduction (`src/stream_engine.py`):**
+  - IoU + centroid Hungarian multi-person tracking with independent 2.2s keypoint ring buffers and lifetime upright reference scaling.
+  - **Motion Gating:** Skips pose inference on static scenes (3–5× compute savings).
+  - **Interactive Exclusion-Zone Polygons:** Draw polygons over beds/couches/chairs in the web UI to suppress lying-down false alarms.
+  - **Two-Tier Post-Fall Dwell Alerting:** Differentiates `NEAR_MISS` (brief slip with immediate recovery) from `CRITICAL_FALL` (remains prone `>= dwell_sec`).
+  - **RTSP / Video / Webcam Worker + 15s Rolling RAM Clip Buffer:** Auto-reconnects on stream drops and exports browser-playable 15-second `.mp4` incident clips.
+- **Multi-Tenant Backend & Dashboard (`server/`):** Built-in JWT auth + Organizations → Sites → Cameras → Incidents, real-time WebSocket alert banner, HMAC-SHA256 signed Webhooks, on-demand video/image upload analyzer, and a **Confirm Fall / Mark False Alarm** feedback loop with JSONL export for continuous retraining.
 
 ## Architecture
 
 ### 1. Video / Live Stream Mode (`TemporalPoseEnsemble` — Primary)
-- **Open-Source Backbone**: Ultralytics **`yolov8n-pose.pt`** (COCO-17 human keypoint estimation, ~31–33 FPS end-to-end on Apple M4).
+- **Open-Source Backbone**: Apache-2.0 **`RTMPose-S + YOLOX-Tiny` (ONNX Runtime)** (COCO-17 human keypoint estimation, ~37–41.5 native FPS / ~115–124 effective FPS at 10 FPS skip on Apple M4 CPU).
 - **Scale-Invariant Biomechanical Kinematics (`src/features.py`)**:
   - Missing-joint interpolation, empty-frame boundary velocity masking, and 3-point median filtering (eliminates detector re-entry & occlusion glitches).
   - Normalized 17-joint trajectories + joint velocities + 18 explicit biomechanical signals per frame (aspect ratio, torso tilt angle, head/hip height above estimated floor, vertical velocity, impact deceleration, angular velocity, post-drop stillness) → 103-dim temporal tensor (`T=32`) and 173-dim temporal summary vector.

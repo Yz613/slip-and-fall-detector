@@ -11,6 +11,9 @@ venv/
 # Raw & extracted datasets (downloaded separately)
 data/
 
-# Auto-downloaded third-party pretrained backbones (YOLOv8n-pose, etc.)
+# Runtime SQLite DB & saved incident clips
+storage/
+
+# Auto-downloaded third-party pretrained backbones
 pretrained/
 *.pt.bak

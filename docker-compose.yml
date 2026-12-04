@@ -1,0 +1,17 @@
+services:
+  fallguard:
+    build: .
+    container_name: fallguard-ai
+    ports:
+      - "8000:8000"
+    environment:
+      - FALLGUARD_JWT_SECRET=${FALLGUARD_JWT_SECRET:-change-this-secret-in-production-32chars}
+      - FALLGUARD_POSE_MODE=${FALLGUARD_POSE_MODE:-lightweight}
+      - FALLGUARD_STORAGE_DIR=/app/storage
+    volumes:
+      - ./storage:/app/storage
+      - rtmlib_cache:/root/.cache/rtmlib
+    restart: unless-stopped
+
+volumes:
+  rtmlib_cache:

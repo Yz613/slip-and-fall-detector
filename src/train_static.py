@@ -17,11 +17,11 @@ import os
 import time
 from typing import Dict, List, Tuple
 
+import cv2
 import joblib
 import numpy as np
 import torch
 from PIL import Image
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
     balanced_accuracy_score,
@@ -32,14 +32,11 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 from sklearn.model_selection import StratifiedGroupKFold
-from sklearn.neural_network import MLPClassifier
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 from transformers import AutoImageProcessor, AutoModel
-from ultralytics import YOLO
 
 from .features import ANKLE_IDXS, HEAD_IDXS, HIP_IDXS, SHOULDER_IDXS, _weighted_part
 from .models import StaticFallClassifier
+from .pose_backbone import RTMPoseBackbone
 
 
 DINOV2_MODEL_ID = "facebook/dinov2-small"
@@ -53,39 +50,27 @@ def get_device() -> torch.device:
     return torch.device("cpu")
 
 
-def extract_static_pose_features(pose_model: YOLO, image_path: str) -> np.ndarray:
-    """Extract 16 scale-invariant static posture & bounding-box geometry features via YOLOv8n-pose."""
-    res = pose_model.predict(image_path, imgsz=640, conf=0.20, verbose=False)[0]
-    h_img, w_img = res.orig_shape
-
-    if res.keypoints is None or len(res.keypoints.data) == 0:
+def extract_static_pose_features(pose_backbone: RTMPoseBackbone, image_path: str) -> np.ndarray:
+    """Extract 16 scale-invariant static posture & bbox geometry features via Apache-2.0 RTMPose."""
+    fr = cv2.imread(image_path)
+    if fr is None:
         return np.zeros(16, dtype=np.float32)
-
-    # Pick the most prominent / most horizontal person candidate if multiple people exist
-    kpts_all = res.keypoints.data.cpu().numpy()  # (N, 17, 3)
-    boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else None
+    h_img, w_img = fr.shape[:2]
+    dets = pose_backbone.detect_people(fr)
+    if not dets:
+        return np.zeros(16, dtype=np.float32)
 
     best_feat = None
     best_score = -1e9
-    for idx in range(len(kpts_all)):
-        k = kpts_all[idx]
+    for d in dets:
+        k = d.keypoints
+        x1, y1, x2, y2 = d.bbox
         valid = (k[:, 2] >= 0.15) & ((k[:, 0] > 0) | (k[:, 1] > 0))
-        if valid.sum() < 3 and boxes is None:
-            continue
-        if boxes is not None and idx < len(boxes):
-            x1, y1, x2, y2 = boxes[idx]
-            bw = max(float(x2 - x1), 1.0)
-            bh = max(float(y2 - y1), 1.0)
-            b_area = (bw * bh) / max(float(w_img * h_img), 1.0)
-            y_bottom_norm = float(y2) / max(float(h_img), 1.0)
-            y_top_norm = float(y1) / max(float(h_img), 1.0)
-        else:
-            xs, ys = k[valid, 0], k[valid, 1]
-            bw = max(float(xs.max() - xs.min()), 1.0)
-            bh = max(float(ys.max() - ys.min()), 1.0)
-            b_area = (bw * bh) / max(float(w_img * h_img), 1.0)
-            y_bottom_norm = float(ys.max()) / max(float(h_img), 1.0)
-            y_top_norm = float(ys.min()) / max(float(h_img), 1.0)
+        bw = max(float(x2 - x1), 1.0)
+        bh = max(float(y2 - y1), 1.0)
+        b_area = (bw * bh) / max(float(w_img * h_img), 1.0)
+        y_bottom_norm = float(y2) / max(float(h_img), 1.0)
+        y_top_norm = float(y1) / max(float(h_img), 1.0)
 
         ar = np.clip(bh / bw, 0.1, 6.0)
         S = max(bh, bw, 10.0)
@@ -107,7 +92,7 @@ def extract_static_pose_features(pose_model: YOLO, image_path: str) -> np.ndarra
         hip_y_norm = float(hp_xy[1]) / max(float(h_img), 1.0) if hp_c > 0 else (y_top_norm + y_bottom_norm) / 2.0
 
         feat = np.array([
-            1.0,  # person detected
+            1.0,
             float(np.log(ar)),
             float(ar),
             float(ang / np.pi),
@@ -125,7 +110,6 @@ def extract_static_pose_features(pose_model: YOLO, image_path: str) -> np.ndarra
             float(valid.mean()),
         ], dtype=np.float32)
 
-        # Prioritize the largest / most central prominent detection
         score = b_area + 0.25 * float(valid.mean())
         if score > best_score:
             best_score = score
@@ -181,11 +165,11 @@ def main() -> None:
     os.makedirs(artifacts_dir, exist_ok=True)
 
     device = get_device()
-    print(f"Static Image Fall Classifier Training on {device} using {DINOV2_MODEL_ID} + yolov8n-pose.pt")
+    print(f"Static Image Fall Classifier Training on {device} using {DINOV2_MODEL_ID} + RTMPose (Apache-2.0 ONNX)")
 
     processor = AutoImageProcessor.from_pretrained(DINOV2_MODEL_ID)
     dino = AutoModel.from_pretrained(DINOV2_MODEL_ID).to(device).eval()
-    pose_model = YOLO(os.path.join(base, "pretrained/yolov8n-pose.pt"))
+    pose_model = RTMPoseBackbone(mode="lightweight", device="cpu")
 
     # 1. Load DeZan train & val
     def load_dezan_split(split: str) -> Tuple[List[str], np.ndarray]:
@@ -284,7 +268,7 @@ def main() -> None:
 
     report = {
         "backbone": DINOV2_MODEL_ID,
-        "pose_backbone": "yolov8n-pose.pt",
+        "pose_backbone": "rtmpose-s (Apache-2.0 ONNX via rtmlib)",
         "dezan_official_val": m_dz,
         "le2i_5fold_video_cv": m_le2i,
     }

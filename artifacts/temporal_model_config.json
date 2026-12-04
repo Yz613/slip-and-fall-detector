@@ -1,5 +1,6 @@
 {
-  "backbone": "yolov8n-pose.pt",
+  "backbone": "rtmpose-s (Apache-2.0 ONNX via rtmlib)",
+  "license": "Apache-2.0 (commercial-safe)",
   "trained_datasets": [
     "CAUCAFall",
     "Essex",

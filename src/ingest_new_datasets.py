@@ -26,7 +26,8 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 import torch
-from ultralytics import YOLO
+
+from .pose_backbone import RTMPoseBackbone
 
 
 DOWNLOADS = os.path.expanduser("~/Downloads")
@@ -35,35 +36,13 @@ OUT_DIR = os.path.join(PROJECT_ROOT, "data", "extracted_poses")
 
 
 def get_pose_device() -> str:
-    if torch.backends.mps.is_available():
-        return "mps"
     if torch.cuda.is_available():
         return "cuda"
     return "cpu"
 
 
-def _pick_primary_person(res) -> np.ndarray:
-    if res.keypoints is None or len(res.keypoints.data) == 0:
-        return np.zeros((17, 3), dtype=np.float32)
-    kpts_all = res.keypoints.data.cpu().numpy()
-    if len(kpts_all) == 1:
-        return kpts_all[0].astype(np.float32)
-    boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else None
-    best_i, best_s = 0, -1.0
-    for i in range(len(kpts_all)):
-        area = 0.0
-        if boxes is not None and i < len(boxes):
-            x1, y1, x2, y2 = boxes[i]
-            area = max(0.0, float((x2 - x1) * (y2 - y1)))
-        sc = area * (0.5 + float(kpts_all[i, :, 2].mean()))
-        if sc > best_s:
-            best_s = sc
-            best_i = i
-    return kpts_all[best_i].astype(np.float32)
-
-
 def extract_video_keypoints(
-    pose_model: YOLO,
+    pose_model: RTMPoseBackbone,
     video_path: str,
     device: str,
     frame_skip: int = 2,
@@ -71,11 +50,7 @@ def extract_video_keypoints(
     start_sec: Optional[float] = None,
     end_sec: Optional[float] = None,
 ) -> Tuple[np.ndarray, float, int]:
-    """Extract (T, 17, 3) keypoints from a video file (or sub-segment) using batched YOLOv8n-pose.
-
-    Returns:
-        (keypoints_array, effective_fps, raw_frame_count_in_segment)
-    """
+    """Extract (T, 17, 3) keypoints from a video file using Apache-2.0 RTMPose ONNX."""
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return np.zeros((0, 17, 3), dtype=np.float32), 15.0, 0
@@ -90,37 +65,24 @@ def extract_video_keypoints(
     if start_f > 0:
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
 
-    # Adaptive skip: if video is already <=18 FPS, keep every frame; if ~25-30 FPS, skip=2
     eff_skip = 1 if raw_fps <= 18.0 else frame_skip
     eff_fps = raw_fps / float(eff_skip)
 
-    frames_buf: List[np.ndarray] = []
     kpts_out: List[np.ndarray] = []
     cur_f = start_f
     raw_read = 0
-
-    def flush_batch() -> None:
-        if not frames_buf:
-            return
-        results = pose_model.predict(frames_buf, imgsz=640, conf=0.20, device=device, verbose=False)
-        for r in results:
-            kpts_out.append(_pick_primary_person(r))
-        frames_buf.clear()
 
     while cur_f < end_f:
         ok, fr = cap.read()
         if not ok:
             break
         if (cur_f - start_f) % eff_skip == 0:
-            frames_buf.append(fr)
-            if len(frames_buf) >= batch_size:
-                flush_batch()
+            kp, _ = pose_model.detect_primary(fr)
+            kpts_out.append(kp)
         cur_f += 1
         raw_read += 1
 
-    flush_batch()
     cap.release()
-
     if not kpts_out:
         return np.zeros((0, 17, 3), dtype=np.float32), eff_fps, raw_read
     return np.stack(kpts_out, axis=0).astype(np.float32), eff_fps, raw_read
@@ -394,8 +356,8 @@ def ingest_essex(pose_model: YOLO, device: str) -> None:
 def main() -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
     device = get_pose_device()
-    print(f"Streaming pose extraction using yolov8n-pose.pt on device={device}")
-    pose_model = YOLO(os.path.join(PROJECT_ROOT, "pretrained", "yolov8n-pose.pt"))
+    print(f"Streaming pose extraction using Apache-2.0 RTMPose ONNX on device={device}")
+    pose_model = RTMPoseBackbone(mode="lightweight", device=device)
     t0 = time.time()
     ingest_caucafall(pose_model, device)
     ingest_gmdcsa24(pose_model, device)

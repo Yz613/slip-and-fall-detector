@@ -1,6 +1,6 @@
 {
   "backbone": "facebook/dinov2-small",
-  "pose_backbone": "yolov8n-pose.pt",
+  "pose_backbone": "rtmpose-s (Apache-2.0 ONNX via rtmlib)",
   "dezan_official_val": {
     "accuracy": 0.9887640449438202,
     "balanced_accuracy": 0.9928571428571429,
@@ -8,7 +8,7 @@
     "recall": 0.9857142857142858,
     "specificity": 1.0,
     "f1": 0.9928057553956835,
-    "roc_auc": 1.0,
+    "roc_auc": 0.9992481203007519,
     "tp": 69,
     "fp": 0,
     "tn": 19,
@@ -21,7 +21,7 @@
     "recall": 0.98989898989899,
     "specificity": 0.7096774193548387,
     "f1": 0.9514563106796117,
-    "roc_auc": 0.8533724340175954,
+    "roc_auc": 0.8494623655913979,
     "tp": 98,
     "fp": 9,
     "tn": 22,

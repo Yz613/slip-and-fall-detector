@@ -29,11 +29,11 @@ import numpy as np
 import torch
 from PIL import Image
 from transformers import AutoImageProcessor, AutoModel
-from ultralytics import YOLO
 
 from .data_loader import slice_sliding_windows
 from .features import estimate_reference_scale, extract_sequence_features
 from .models import PoseBiGRUAttention, PoseTCNAttention
+from .pose_backbone import RTMPoseBackbone
 from .train_static import DINOV2_MODEL_ID, extract_static_pose_features
 
 # COCO-17 skeleton connections for annotated visualization
@@ -58,14 +58,13 @@ class SlipAndFallDetector:
     def __init__(
         self,
         artifacts_dir: Optional[str] = None,
-        pose_weights: Optional[str] = None,
+        pose_mode: str = "lightweight",
         threshold: float = 0.50,
         load_static: bool = False,
     ):
         root = _default_project_root()
         self.artifacts_dir = artifacts_dir or os.path.join(root, "artifacts")
-        default_pose = os.path.join(root, "pretrained", "yolov8n-pose.pt")
-        self.pose_weights = pose_weights or (default_pose if os.path.exists(default_pose) else "yolov8n-pose.pt")
+        self.pose_mode = pose_mode
         self.threshold = threshold
 
         # Load config
@@ -78,16 +77,17 @@ class SlipAndFallDetector:
                 "window_len": 64,
                 "stride": 16,
                 "target_len": 32,
-                "ensemble_weights": {"bigru": 0.20, "tcn": 0.30, "kinematic": 0.50},
+                "ensemble_weights": {"bigru": 0.25, "tcn": 0.30, "kinematic": 0.45},
             }
 
         self.win_len = int(self.cfg.get("window_len", 64))
         self.stride = int(self.cfg.get("stride", 16))
         self.target_len = int(self.cfg.get("target_len", 32))
-        self.weights = self.cfg.get("ensemble_weights", {"bigru": 0.20, "tcn": 0.30, "kinematic": 0.50})
+        self.weights = self.cfg.get("ensemble_weights", {"bigru": 0.25, "tcn": 0.30, "kinematic": 0.45})
 
-        # Open-source pose backbone (Ultralytics YOLOv8n-pose)
-        self.pose_model = YOLO(self.pose_weights)
+        # 100% Apache-2.0 commercial-safe pose backbone (YOLOX + RTMPose ONNX)
+        pose_dev = "cuda" if torch.cuda.is_available() else "cpu"
+        self.pose_model = RTMPoseBackbone(mode=pose_mode, device=pose_dev)
 
         # Load trained temporal ensemble (CPU is <2ms per batch and portable everywhere)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -126,27 +126,8 @@ class SlipAndFallDetector:
         self._static_loaded = True
 
     def extract_pose_from_frame(self, frame_bgr: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-        """Run YOLOv8n-pose on one BGR frame; return primary person (17, 3) keypoints and bbox xyxy."""
-        res = self.pose_model.predict(frame_bgr, imgsz=640, conf=0.25, verbose=False)[0]
-        if res.keypoints is None or len(res.keypoints.data) == 0:
-            return np.zeros((17, 3), dtype=np.float32), None
-        kpts_all = res.keypoints.data.cpu().numpy()  # (N, 17, 3)
-        boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else None
-        # Select highest-confidence / largest person
-        if len(kpts_all) == 1:
-            return kpts_all[0].astype(np.float32), (boxes[0] if boxes is not None else None)
-        best_i = 0
-        best_s = -1.0
-        for i in range(len(kpts_all)):
-            area = 0.0
-            if boxes is not None and i < len(boxes):
-                x1, y1, x2, y2 = boxes[i]
-                area = max(0.0, float((x2 - x1) * (y2 - y1)))
-            sc = area * (0.5 + float(kpts_all[i, :, 2].mean()))
-            if sc > best_s:
-                best_s = sc
-                best_i = i
-        return kpts_all[best_i].astype(np.float32), (boxes[best_i] if boxes is not None else None)
+        """Run Apache-2.0 RTMPose ONNX on one BGR frame; return primary person (17, 3) keypoints and bbox xyxy."""
+        return self.pose_model.detect_primary(frame_bgr)
 
     def score_keypoint_windows(
         self,

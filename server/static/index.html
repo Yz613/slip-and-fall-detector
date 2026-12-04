@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>FallGuard AI — Slip &amp; Fall Safety Monitor</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Auth View -->
+  <main id="auth-view" class="auth-shell">
+    <section class="auth-card" aria-labelledby="auth-heading">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">FG</span>
+        <div>
+          <h1 id="auth-heading">FallGuard AI</h1>
+          <p class="muted">Apache-2.0 RTMPose Multi-Camera Safety Platform</p>
+        </div>
+      </div>
+
+      <div class="auth-tabs" role="tablist">
+        <button type="button" id="tab-login" class="tab-btn active" role="tab" aria-selected="true">Sign In</button>
+        <button type="button" id="tab-register" class="tab-btn" role="tab" aria-selected="false">Create Organization</button>
+      </div>
+
+      <form id="login-form" class="stack">
+        <label class="field">
+          <span>Email</span>
+          <input type="email" name="email" value="admin@fallguard.local" required autocomplete="username" />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input type="password" name="password" value="fallguard123" required autocomplete="current-password" />
+        </label>
+        <button type="submit" class="btn primary full">Sign In</button>
+        <p class="hint">Demo admin seeded automatically: <code>admin@fallguard.local</code> / <code>fallguard123</code></p>
+      </form>
+
+      <form id="register-form" class="stack hidden">
+        <label class="field">
+          <span>Organization Name</span>
+          <input type="text" name="org_name" placeholder="Sunrise Eldercare" required />
+        </label>
+        <label class="field">
+          <span>Full Name</span>
+          <input type="text" name="full_name" placeholder="Jane Doe" required />
+        </label>
+        <label class="field">
+          <span>Email</span>
+          <input type="email" name="email" placeholder="jane@facility.org" required autocomplete="email" />
+        </label>
+        <label class="field">
+          <span>Password (min 6 chars)</span>
+          <input type="password" name="password" minlength="6" required autocomplete="new-password" />
+        </label>
+        <button type="submit" class="btn primary full">Create Organization &amp; Sign In</button>
+      </form>
+
+      <p id="auth-error" class="error-msg" role="alert" aria-live="polite"></p>
+    </section>
+  </main>
+
+  <!-- App Shell -->
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mark" aria-hidden="true">FG</span>
+        <div>
+          <strong id="org-title">FallGuard AI</strong>
+          <span class="badge neutral">Apache-2.0 RTMPose</span>
+        </div>
+      </div>
+      <nav class="nav-tabs" aria-label="Main navigation">
+        <button type="button" class="nav-btn active" data-panel="cameras">Cameras</button>
+        <button type="button" class="nav-btn" data-panel="incidents">Incidents <span id="pending-badge" class="pill hidden">0</span></button>
+        <button type="button" class="nav-btn" data-panel="analyze">Instant Analyzer</button>
+        <button type="button" class="nav-btn" data-panel="settings">Webhooks &amp; Sites</button>
+      </nav>
+      <div class="topbar-right">
+        <span id="ws-status" class="status-dot offline" title="Real-time WebSocket alert stream">Disconnected</span>
+        <span id="user-email" class="muted hide-sm"></span>
+        <button type="button" id="logout-btn" class="btn ghost sm">Sign Out</button>
+      </div>
+    </header>
+
+    <!-- Live Alert Toast Banner -->
+    <div id="live-banner" class="live-banner hidden" role="alert" aria-live="assertive"></div>
+
+    <main class="content">
+      <!-- Panel 1: Cameras -->
+      <section id="panel-cameras" class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Connected Cameras</h2>
+            <p class="muted">RTSP streams, local video files, frame directories, or webcams with motion gating &amp; exclusion zones.</p>
+          </div>
+          <div class="row">
+            <button type="button" id="refresh-cams-btn" class="btn ghost">Refresh</button>
+            <button type="button" id="open-add-cam-btn" class="btn primary">+ Connect Camera</button>
+          </div>
+        </div>
+        <div id="cameras-grid" class="camera-grid"></div>
+      </section>
+
+      <!-- Panel 2: Incidents -->
+      <section id="panel-incidents" class="panel hidden">
+        <div class="panel-header">
+          <div>
+            <h2>Fall Incidents &amp; Feedback Loop</h2>
+            <p class="muted">Review 15-second clips and label alerts as Confirmed Fall or False Alarm to improve future models.</p>
+          </div>
+          <div class="row">
+            <button type="button" id="export-feedback-btn" class="btn ghost">Export Labeled JSONL</button>
+            <button type="button" id="refresh-inc-btn" class="btn ghost">Refresh</button>
+          </div>
+        </div>
+        <div id="incidents-list" class="incident-list"></div>
+      </section>
+
+      <!-- Panel 3: Instant Upload Analyzer -->
+      <section id="panel-analyze" class="panel hidden">
+        <div class="panel-header">
+          <div>
+            <h2>Instant Video &amp; Image Analyzer</h2>
+            <p class="muted">Upload any MP4/AVI clip (Temporal RTMPose Ensemble) or JPG/PNG photo (DINOv2-small + RTMPose).</p>
+          </div>
+        </div>
+        <form id="upload-form" class="card stack max-md">
+          <label class="field">
+            <span>Select Video or Image</span>
+            <input type="file" id="upload-file" accept="video/*,image/*" required />
+          </label>
+          <div class="grid-2">
+            <label class="field">
+              <span>Frame Skip (videos)</span>
+              <select id="upload-skip">
+                <option value="3" selected>Skip 3 (10 FPS — 3.5x faster, recommended)</option>
+                <option value="2">Skip 2 (15 FPS)</option>
+                <option value="1">Skip 1 (Full 30 FPS)</option>
+                <option value="5">Skip 5 (6 FPS — fast archive scan)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Alert Threshold</span>
+              <input type="number" id="upload-threshold" value="0.60" min="0.10" max="0.95" step="0.05" />
+            </label>
+          </div>
+          <button type="submit" id="upload-submit" class="btn primary">Analyze File</button>
+        </form>
+        <div id="upload-result" class="card hidden max-md"></div>
+      </section>
+
+      <!-- Panel 4: Webhooks & Sites -->
+      <section id="panel-settings" class="panel hidden">
+        <div class="grid-2-wide">
+          <div class="card stack">
+            <div class="panel-header compact">
+              <div>
+                <h3>Signed Webhooks (HMAC-SHA256)</h3>
+                <p class="muted">Receive real-time JSON alerts on <code>fall.critical_fall</code> and <code>fall.near_miss</code>.</p>
+              </div>
+              <button type="button" id="test-webhooks-btn" class="btn ghost sm">Send Test Ping</button>
+            </div>
+            <form id="webhook-form" class="row wrap">
+              <input type="text" name="name" placeholder="Label (e.g. Ops Pager)" required />
+              <input type="url" name="url" placeholder="https://hooks.example.com/fall" required />
+              <button type="submit" class="btn primary sm">Add Webhook</button>
+            </form>
+            <div id="webhooks-list" class="stack-sm"></div>
+            <p id="webhook-msg" class="muted"></p>
+          </div>
+
+          <div class="card stack">
+            <h3>Facility Sites</h3>
+            <form id="site-form" class="row wrap">
+              <input type="text" name="name" placeholder="Site Name (e.g. East Wing)" required />
+              <input type="text" name="address" placeholder="Address (optional)" />
+              <button type="submit" class="btn primary sm">Add Site</button>
+            </form>
+            <div id="sites-list" class="stack-sm"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native Modal: Add Camera -->
+  <dialog id="add-cam-dialog" closedby="any" aria-labelledby="add-cam-title">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h1 id="add-cam-title">Connect Camera</h1>
+        <form method="dialog"><button type="submit" class="btn ghost sm" aria-label="Close">✕</button></form>
+      </div>
+      <form id="add-cam-form" class="stack">
+        <label class="field">
+          <span>Facility Site</span>
+          <select name="site_id" id="cam-site-select" required></select>
+        </label>
+        <label class="field">
+          <span>Camera Name</span>
+          <input type="text" name="name" placeholder="Lobby North Cam" required autofocus />
+        </label>
+        <label class="field">
+          <span>Stream Source (RTSP URL, local video path, or <code>0</code> for webcam)</span>
+          <input type="text" name="source_url" placeholder="rtsp://user:pass@192.168.1.50:554/stream1" required />
+        </label>
+        <div class="grid-3">
+          <label class="field">
+            <span>Threshold</span>
+            <input type="number" name="threshold" value="0.60" min="0.1" max="0.95" step="0.05" />
+          </label>
+          <label class="field">
+            <span>Critical Dwell (s)</span>
+            <input type="number" name="critical_dwell_sec" value="5.0" min="0.5" max="60" step="0.5" />
+          </label>
+          <label class="field">
+            <span>Target FPS</span>
+            <input type="number" name="target_fps" value="10" min="5" max="30" step="1" />
+          </label>
+        </div>
+        <label class="check-row">
+          <input type="checkbox" name="enable_motion_gate" checked />
+          <span>Enable Motion Gating (skip static frames to cut compute 3–5×)</span>
+        </label>
+        <div class="dialog-actions">
+          <button type="button" id="cancel-add-cam" class="btn ghost">Cancel</button>
+          <button type="submit" class="btn primary">Save Camera</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Native Modal: Exclusion-Zone Polygon Editor -->
+  <dialog id="zone-dialog" class="dialog-wide" closedby="any" aria-labelledby="zone-title">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h1 id="zone-title">Exclusion-Zone Editor</h1>
+        <form method="dialog"><button type="submit" class="btn ghost sm" aria-label="Close">✕</button></form>
+      </div>
+      <p class="muted">Click on the camera frame to place polygon vertices around beds, couches, or chairs. Click <strong>Finish Polygon</strong> when done.</p>
+      <div class="zone-canvas-wrap">
+        <canvas id="zone-canvas" width="640" height="480"></canvas>
+      </div>
+      <div class="row wrap space-between">
+        <div class="row wrap">
+          <input type="text" id="zone-name-input" placeholder="Zone name (e.g. Living Room Couch)" value="Couch / Bed Zone" />
+          <button type="button" id="finish-poly-btn" class="btn ghost sm">Finish Polygon</button>
+          <button type="button" id="clear-zones-btn" class="btn danger-ghost sm">Clear All Zones</button>
+        </div>
+        <div class="row">
+          <button type="button" id="save-zones-btn" class="btn primary">Save Zones</button>
+        </div>
+      </div>
+      <div id="zone-list-chips" class="row wrap"></div>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
